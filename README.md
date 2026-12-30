@@ -20,7 +20,7 @@ One Windows app for a Logitech MX Master 4 and a Keychron K2 HE. It talks to bot
 
 ## Use
 
-Run `DeskTuner.exe`; there is nothing to install. Quit Logi Options+ first, because it changes the same mouse settings. Custom mouse buttons work while DeskTuner is running, including from the tray. If it is ever killed instead of quit, turn the mouse off and on to get the normal buttons back.
+Download [`dist/DeskTuner.exe`](dist/DeskTuner.exe) (Windows 10 or 11, 64-bit) and run it; there is nothing to install. It is not signed, so Windows may show a SmartScreen warning. Quit Logi Options+ first, because it changes the same mouse settings. Custom mouse buttons work while DeskTuner is running, including from the tray. If it is ever killed instead of quit, turn the mouse off and on to get the normal buttons back.
 
 The first time it sees the keyboard, it saves the keyboard's original settings in `%APPDATA%\DeskTuner`. No keyboard change is made if that copy cannot be written.
 
