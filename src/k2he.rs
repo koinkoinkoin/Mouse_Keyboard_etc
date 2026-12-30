@@ -20,7 +20,21 @@ mod cmd {
     pub const KEYMAP_READ: u8 = 0x12;
     pub const FIRMWARE: u8 = 0xA1;
     pub const DEFAULT_LAYER: u8 = 0xA3;
+    pub const FEATURES: u8 = 0xA2;
+    pub const RGB: u8 = 0xA8;
     pub const ANALOG: u8 = 0xA9;
+    pub const VALUE_KEYBOARD: u8 = 0x02;
+}
+
+mod rgb {
+    pub const INDICATOR_GET: u8 = 3;
+    pub const INDICATOR_SET: u8 = 4;
+    pub const LED_COUNT: u8 = 5;
+    pub const LED_INDEX: u8 = 6;
+    pub const TYPE_GET: u8 = 7;
+    pub const TYPE_SET: u8 = 8;
+    pub const COLOR_GET: u8 = 9;
+    pub const COLOR_SET: u8 = 10;
 }
 
 mod analog {
@@ -150,8 +164,24 @@ pub const EFFECTS: &[&str] = &[
     "Off", "Solid color", "Breathing", "Band spiral", "Cycle all", "Cycle left to right", "Cycle up and down",
     "Rainbow chevron", "Cycle out and in", "Cycle out and in, dual", "Pinwheel", "Spiral", "Dual beacon",
     "Rainbow beacon", "Jellybean raindrops", "Pixel rain", "Typing heatmap", "Digital rain", "Reactive",
-    "Reactive wide", "Reactive nexus", "Splash", "Solid splash",
+    "Reactive wide", "Reactive nexus", "Splash", "Solid splash", "Per-key colors", "Mixed zones",
 ];
+
+/// Effects that only firmware with per-key colors has.
+pub const PER_KEY_EFFECT: u8 = 23;
+
+/// Hue and saturation. The firmware applies one brightness to the whole keyboard.
+pub type Hs = (u8, u8);
+
+/// Lock-key indicator, which the firmware paints over every effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Indicator {
+    /// Bit 1 turns the Caps Lock indicator off.
+    pub disabled: u8,
+    pub hue: u8,
+    pub sat: u8,
+    pub val: u8,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Live {
@@ -430,6 +460,82 @@ impl K2He {
             set(4, new.hue, new.sat)?;
         }
         Ok(())
+    }
+
+    fn rgb(&mut self, sub: u8, data: &[u8]) -> Result<[u8; 32]> {
+        let mut req = vec![cmd::RGB, sub];
+        req.extend_from_slice(data);
+        let r = self.xfer(&req, 2)?;
+        ensure!(r[2] == 0, "keyboard refused the lighting change (command {sub})");
+        Ok(r)
+    }
+
+    /// Whether the firmware accepts a color for each key.
+    pub fn has_per_key(&mut self) -> bool {
+        // Bit 7 of the second feature byte.
+        self.xfer(&[cmd::FEATURES], 1).is_ok_and(|r| r[2] & 0x80 != 0) && self.rgb(rgb::LED_COUNT, &[]).is_ok()
+    }
+
+    /// Matrix position of every light, by light number.
+    pub fn led_map(&mut self) -> Result<Vec<Option<(u8, u8)>>> {
+        let n = self.rgb(rgb::LED_COUNT, &[])?[3] as usize;
+        let mut map = vec![None; n];
+        for r in 0..ROWS as u8 {
+            // The reply has no status byte of its own: the first index follows it.
+            let a = self.rgb(rgb::LED_INDEX, &[r, 0xFF, 0xFF, 0])?;
+            for c in 0..COLS {
+                if let Some(slot) = map.get_mut(a[3 + c] as usize) {
+                    *slot = Some((r, c as u8));
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn colors(&mut self, count: usize) -> Result<Vec<Hs>> {
+        let mut v = Vec::with_capacity(count);
+        while v.len() < count {
+            let n = 9.min(count - v.len());
+            let r = self.rgb(rgb::COLOR_GET, &[v.len() as u8, n as u8])?;
+            v.extend((0..n).map(|i| (r[3 + 3 * i], r[4 + 3 * i])));
+        }
+        Ok(v)
+    }
+
+    /// Change up to nine lights in a row. Kept in memory only, so it causes no flash wear.
+    pub fn set_colors(&mut self, first: usize, c: &[Hs]) -> Result<()> {
+        let mut d = vec![first as u8, c.len() as u8];
+        for &(h, s) in c {
+            d.extend_from_slice(&[h, s, 255]);
+        }
+        self.rgb(rgb::COLOR_SET, &d).map(|_| ())
+    }
+
+    pub fn per_key_type(&mut self) -> Result<u8> {
+        Ok(self.rgb(rgb::TYPE_GET, &[])?[3])
+    }
+
+    pub fn set_per_key_type(&mut self, t: u8) -> Result<()> {
+        self.rgb(rgb::TYPE_SET, &[t]).map(|_| ())
+    }
+
+    pub fn indicator(&mut self) -> Result<Indicator> {
+        let r = self.rgb(rgb::INDICATOR_GET, &[])?;
+        Ok(Indicator { disabled: r[4], hue: r[5], sat: r[6], val: r[7] })
+    }
+
+    pub fn set_indicator(&mut self, i: Indicator) -> Result<()> {
+        self.rgb(rgb::INDICATOR_SET, &[i.disabled, i.hue, i.sat, i.val]).map(|_| ())
+    }
+
+    pub fn effect(&mut self) -> Result<u8> {
+        Ok(self.xfer(&[cmd::VALUE_GET, 3, 2], 3)?[3])
+    }
+
+    /// Keys held down, one bit per column. Read from the keyboard, so no Windows keyboard hook is needed.
+    pub fn pressed(&mut self) -> Result<[u16; ROWS]> {
+        let r = self.xfer(&[cmd::VALUE_KEYBOARD, 3, 0], 2)?;
+        Ok(std::array::from_fn(|i| u16::from_be_bytes([r[3 + 2 * i], r[4 + 2 * i]])))
     }
 
     pub fn save_light(&mut self) -> Result<()> {

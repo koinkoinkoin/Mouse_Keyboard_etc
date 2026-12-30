@@ -237,6 +237,9 @@ impl crate::actions::Output for Recorder {
     fn open(&mut self, t: &str) {
         self.0.lock().unwrap().push(format!("open {t}"));
     }
+    fn ring(&mut self, _: &[crate::ring::Menu], id: u32, down: bool) {
+        self.0.lock().unwrap().push(format!("{}ring{id}", if down { '+' } else { '-' }));
+    }
 }
 
 // ---------------------------------------------------------------- keyboard
@@ -254,6 +257,13 @@ struct Board {
     live: [[u8; COLS]; ROWS],
     keymap: Vec<u8>,
     light: [u8; 6],
+    /// Light settings in flash.
+    stored: [u8; 6],
+    colors: Vec<[u8; 3]>,
+    color_type: u8,
+    indicator: [u8; 4],
+    leds: Vec<(u8, u8)>,
+    held: Option<(u8, u8)>,
     calibration: u8,
     saves: usize,
     ticks: f32,
@@ -281,6 +291,32 @@ impl Board {
         let mut p = vec![0; PROFILE];
         p[..4].copy_from_slice(&pack(1, 20, 4, 4, 0, 0));
         p
+    }
+
+    fn rgb(&mut self, d: &mut [u8]) {
+        let (at, n) = (d[2] as usize, d[3] as usize);
+        let mut ok = true;
+        match d[1] {
+            3 => {
+                d[3] = 2;
+                d[4..8].copy_from_slice(&self.indicator);
+            }
+            4 => self.indicator.copy_from_slice(&d[2..6]),
+            5 => d[3] = self.leds.len() as u8,
+            6 => {
+                let r = d[2];
+                for c in 0..COLS {
+                    d[3 + c] = self.leds.iter().position(|&k| k == (r, c as u8)).map_or(0xFF, |i| i as u8);
+                }
+            }
+            7 => d[3] = self.color_type,
+            8 => self.color_type = d[2],
+            9 | 10 if n > 9 || at + n > self.colors.len() => ok = false,
+            9 => (0..n).for_each(|i| d[3 + 3 * i..6 + 3 * i].copy_from_slice(&self.colors[at + i])),
+            10 => (0..n).for_each(|i| self.colors[at + i].copy_from_slice(&d[4 + 3 * i..7 + 3 * i])),
+            _ => ok = false,
+        }
+        d[2] = !ok as u8;
     }
 
     fn analog(&mut self, d: &mut [u8]) {
@@ -402,6 +438,12 @@ impl KeyboardSim {
             live: [[20; COLS]; ROWS],
             keymap,
             light: [0, 180, 5, 128, 22, 230],
+            stored: [0, 180, 5, 128, 22, 230],
+            colors: vec![[10, 20, 30]; crate::layout::for_pid(pid).unwrap().1.len()],
+            color_type: 2,
+            indicator: [0, 255, 0, 255],
+            leds: crate::layout::for_pid(pid).unwrap().1.iter().map(|k| (k.0, k.1)).collect(),
+            held: None,
             calibration: 0,
             saves: 0,
             ticks: 0.0,
@@ -416,6 +458,45 @@ impl KeyboardSim {
     #[cfg(test)]
     pub fn live_actuation(&self, k: (u8, u8)) -> u8 {
         self.board.lock().unwrap().live[k.0 as usize][k.1 as usize]
+    }
+
+    /// Light registers, key colors, color type, indicator.
+    #[cfg(test)]
+    pub fn lighting(&self) -> ([u8; 6], Vec<[u8; 2]>, u8, [u8; 4]) {
+        let b = self.board.lock().unwrap();
+        (b.light, b.colors.iter().map(|c| [c[0], c[1]]).collect(), b.color_type, b.indicator)
+    }
+
+    #[cfg(test)]
+    pub fn effect(&self) -> u8 {
+        self.board.lock().unwrap().light[2]
+    }
+
+    #[cfg(test)]
+    pub fn stored_effect(&self) -> u8 {
+        self.board.lock().unwrap().stored[2]
+    }
+
+    #[cfg(test)]
+    pub fn press_effect_key(&self, e: u8) {
+        self.board.lock().unwrap().light[2] = e;
+    }
+
+    #[cfg(test)]
+    pub fn indicator(&self) -> [u8; 4] {
+        self.board.lock().unwrap().indicator
+    }
+
+    #[cfg(test)]
+    pub fn hold(&self, k: Option<(u8, u8)>) {
+        self.board.lock().unwrap().held = k;
+    }
+
+    #[cfg(test)]
+    pub fn color(&self, k: (u8, u8)) -> (u8, u8) {
+        let b = self.board.lock().unwrap();
+        let c = b.colors[b.leds.iter().position(|&l| l == k).unwrap()];
+        (c[0], c[1])
     }
 
     #[cfg(test)]
@@ -444,7 +525,15 @@ impl Link for KeyboardSim {
             0x07 => b.light[d[2] as usize] = d[3],
             0x08 if d[2] == 4 => d[3..5].copy_from_slice(&b.light[4..6]),
             0x08 => d[3] = b.light[d[2] as usize],
-            0x09 => {}
+            0x09 => b.stored = b.light,
+            0x02 => {
+                d[3..15].fill(0);
+                if let Some((r, c)) = b.held {
+                    d[3 + 2 * r as usize..5 + 2 * r as usize].copy_from_slice(&(1u16 << c).to_be_bytes());
+                }
+            }
+            0xA2 => d[1..3].copy_from_slice(&[0, 0x8F]),
+            0xA8 => b.rgb(&mut d),
             0x11 => d[1] = 4,
             0x12 => {
                 let o = u16::from_be_bytes([d[1], d[2]]) as usize;

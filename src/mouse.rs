@@ -69,6 +69,9 @@ pub enum Cmd {
     Apply(Box<MouseConfig>),
     PlayHaptic(u8),
     SwitchHost(u8),
+    /// From the radial menu.
+    #[cfg(windows)]
+    Ring(crate::ring_win::Out),
     /// Hand the buttons back to the mouse and stop.
     Quit,
 }
@@ -290,6 +293,7 @@ enum Held {
     Keys(Shortcut),
     Click(Click),
     Gesture { dx: i32, dy: i32, done: bool },
+    Ring,
     Other,
 }
 
@@ -321,6 +325,10 @@ impl Runner {
                     Held::Click(*k)
                 }
                 Action::Gestures(_) => Held::Gesture { dx: 0, dy: 0, done: false },
+                Action::Ring(id) => {
+                    out.ring(&c.menus, *id, true);
+                    Held::Ring
+                }
                 other => {
                     self.once(other, h, s, c, out);
                     Held::Other
@@ -376,6 +384,11 @@ impl Runner {
                 out.click(*k, false);
             }
             Action::Open(p) if !p.is_empty() => out.open(p),
+            // Opened by a gesture: it stays until an item is clicked.
+            Action::Ring(id) => {
+                out.ring(&c.menus, *id, true);
+                out.ring(&c.menus, *id, false);
+            }
             Action::NextDpi => {
                 let cur = s.dpi.unwrap_or(0);
                 let mut p = c.dpi_presets.clone();
@@ -410,6 +423,7 @@ fn release(held: Held, out: &mut dyn Output) {
             }
         }
         Held::Click(k) => out.click(k, false),
+        Held::Ring => out.ring(&[], 0, false),
         _ => {}
     }
 }
@@ -474,6 +488,14 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<State>>, mut cfg: MouseConfig, m
                 match rx.try_recv() {
                     Ok(Cmd::Apply(c)) => newest = Some(*c),
                     Ok(Cmd::PlayHaptic(w)) => s.error = h.call(f::HAPTIC, 4, &[w]).err().map(|e| e.to_string()),
+                    #[cfg(windows)]
+                    Ok(Cmd::Ring(crate::ring_win::Out::Tick)) => {
+                        if cfg.haptic_menu {
+                            pulse(&mut h, &s);
+                        }
+                    }
+                    #[cfg(windows)]
+                    Ok(Cmd::Ring(crate::ring_win::Out::Run(a))) => runner.once(&a, &mut h, &mut s, &cfg, &mut *out),
                     Ok(Cmd::SwitchHost(n)) => {
                         runner.release_all(&mut *out);
                         let _ = h.send_only(f::CHANGE_HOST, 1, &[n]);
@@ -588,7 +610,7 @@ mod tests {
         let ctrl_c = Action::Shortcut(Shortcut { ctrl: true, vk: 0x43, ..Default::default() });
         let g = Gestures { up: ctrl_c.clone(), tap: Action::Click(Click::Middle), ..Default::default() };
         let cfg = MouseConfig {
-            buttons: [(0xC3, Action::Gestures(Box::new(g))), (0x53, ctrl_c), (0x56, Action::NextDpi)].into(),
+            buttons: [(0xC3, Action::Gestures(Box::new(g))), (0x53, ctrl_c), (0x56, Action::NextDpi), (0x1A0, Action::Ring(1))].into(),
             ..Default::default()
         };
         let (tx, rx) = mpsc::channel();
@@ -605,7 +627,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        wait("diverted", &|| shared.lock().unwrap().diverted.len() == 3);
+        wait("diverted", &|| shared.lock().unwrap().diverted.len() == 4);
         sim.press(&[0x53]);
         wait("down", &|| rec.log() == ["+11", "+43"]);
         sim.press(&[]);
@@ -622,9 +644,13 @@ mod tests {
         wait("swipe", &|| rec.log() == ["+11", "+43", "-43", "-11"]);
         sim.press(&[0x56]);
         wait("dpi", &|| shared.lock().unwrap().dpi == Some(1600));
+        rec.clear();
+        sim.press(&[0x1A0]);
+        sim.press(&[]);
+        wait("ring", &|| rec.log() == ["+ring1", "-ring0"]);
         // Settings survive a sleep that wipes the mouse.
         sim.sleep_and_wake();
-        wait("restored", &|| sim.diverted() == 3);
+        wait("restored", &|| sim.diverted() == 4);
         tx.send(Cmd::Quit).unwrap();
         t.join().unwrap();
         assert_eq!(sim.diverted(), 0);

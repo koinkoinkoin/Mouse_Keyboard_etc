@@ -268,11 +268,12 @@ pub const JIS: &[Key] = &[
     (5, 14, 15.0, 5.0, 1.0, 1.0),
 ];
 
-/// Layout for a K2 HE USB product id.
+/// Layout for a K2 HE USB product id. Hardware revisions have their own ids, listed on
+/// Keychron's firmware page for the HE series.
 pub fn for_pid(pid: u16) -> Option<(&'static str, &'static [Key])> {
     match pid {
-        0x0E20 => Some(("ANSI", ANSI)),
-        0x0E21 => Some(("ISO", ISO)),
+        0x0E20 | 0x0E24 | 0x0E25 | 0x0E27 => Some(("ANSI", ANSI)),
+        0x0E21 | 0x0E26 | 0x0E2A => Some(("ISO", ISO)),
         0x0E22 => Some(("JIS", JIS)),
         _ => None,
     }

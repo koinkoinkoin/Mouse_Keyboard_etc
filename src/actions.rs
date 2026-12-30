@@ -44,6 +44,8 @@ pub enum Action {
     NextDpi,
     ToggleWheel,
     Gestures(Box<Gestures>),
+    /// Radial menu, by id.
+    Ring(u32),
 }
 
 pub const VK_NAMES: &[(u16, &str)] = &[
@@ -141,6 +143,7 @@ impl Action {
             Action::Open(p) if p.is_empty() => "Open an app or file".into(),
             Action::Open(p) => format!("Open {}", p.rsplit(['\\', '/']).next().unwrap_or(p)),
             Action::Gestures(_) => "Gestures".into(),
+            Action::Ring(_) => "Radial menu".into(),
             Action::Click(c) => format!("{c:?} click"),
             Action::NextDpi | Action::ToggleWheel => unreachable!("covered by presets"),
         }
@@ -152,9 +155,15 @@ pub trait Output: Send {
     fn key(&mut self, vk: u16, down: bool);
     fn click(&mut self, c: Click, down: bool);
     fn open(&mut self, target: &str);
+    /// Show a radial menu, or tell it that the button was let go.
+    fn ring(&mut self, menus: &[crate::ring::Menu], id: u32, down: bool);
 }
 
-pub struct System;
+/// The real thing. The sender reaches the radial menu's window.
+pub struct System {
+    #[cfg(windows)]
+    pub ring: std::sync::mpsc::Sender<crate::ring_win::Msg>,
+}
 
 #[cfg(windows)]
 impl Output for System {
@@ -202,6 +211,11 @@ impl Output for System {
     fn open(&mut self, target: &str) {
         crate::win::shell_open(target);
     }
+
+    fn ring(&mut self, menus: &[crate::ring::Menu], id: u32, down: bool) {
+        use crate::ring_win::Msg;
+        let _ = self.ring.send(if down { Msg::Press(menus.to_vec(), id) } else { Msg::Release });
+    }
 }
 
 #[cfg(not(windows))]
@@ -209,4 +223,5 @@ impl Output for System {
     fn key(&mut self, _vk: u16, _down: bool) {}
     fn click(&mut self, _c: Click, _down: bool) {}
     fn open(&mut self, _target: &str) {}
+    fn ring(&mut self, _: &[crate::ring::Menu], _: u32, _: bool) {}
 }

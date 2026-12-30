@@ -9,7 +9,10 @@ mod keyboard;
 mod keycodes;
 mod layout;
 mod mouse;
+mod ring;
+mod ring_win;
 mod sim;
+mod stack;
 mod ui;
 mod win;
 
@@ -82,14 +85,23 @@ fn start(ctx: &eframe::egui::Context, config: &config::Config, demo: bool) -> Ar
             Box::new(sim::Recorder::default()),
         )
     } else {
-        (Box::new(hidpp::find_mouse), Box::new(k2he::find), Box::new(actions::System))
+        #[cfg(windows)]
+        let system = {
+            let (tx, rx) = mpsc::channel();
+            ring_win::spawn(rx, mouse_tx.clone());
+            actions::System { ring: tx }
+        };
+        #[cfg(not(windows))]
+        let system = actions::System {};
+        (Box::new(hidpp::find_mouse), Box::new(k2he::find), Box::new(system))
     };
     let backups = if demo { std::env::temp_dir().join("DeskTuner-demo") } else { config::dir() };
 
     let (ms, ks, cfg, r2) = (mouse_state.clone(), keyboard_state.clone(), config.mouse.clone(), repaint.clone());
+    let lights = config.lighting.clone();
     let threads = vec![
         std::thread::spawn(move || mouse::run(mouse_rx, ms, cfg, find_mouse, out, repaint)),
-        std::thread::spawn(move || keyboard::run(kb_rx, ks, find_kb, backups, r2)),
+        std::thread::spawn(move || keyboard::run(kb_rx, ks, lights, find_kb, backups, r2)),
     ];
     Arc::new(Engines { mouse: mouse_tx, mouse_state, keyboard: kb_tx, keyboard_state, threads: Mutex::new(threads) })
 }
@@ -126,7 +138,7 @@ fn report() -> String {
         Ok(Some((mut k, pid))) => match keyboard::read_state(&mut k, pid) {
             Ok(s) => {
                 let globals: Vec<_> = s.profiles.iter().map(|p| p.global).collect();
-                writeln!(o, "keyboard {pid:04X} fw {:?} {:?} layers {} default {} light {:?}\nglobals {globals:?}\nlive {:?}\nerror {:?}", s.firmware, s.info, s.keymap.len(), s.default_layer, s.light, k.live((3, 1)), s.error)
+                writeln!(o, "keyboard {pid:04X} fw {:?} {:?} layers {} default {} light {:?} per-key {}\nglobals {globals:?}\nlive {:?}\nerror {:?}", s.firmware, s.info, s.keymap.len(), s.default_layer, s.light, s.per_key, k.live((3, 1)), s.error)
             }
             Err(e) => writeln!(o, "keyboard read failed: {e}"),
         },

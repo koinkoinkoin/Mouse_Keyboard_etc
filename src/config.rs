@@ -1,6 +1,7 @@
 //! Settings kept on the PC. The keyboard stores its own settings, so only the mouse needs this.
 
 use crate::actions::Action;
+use crate::ring::Menu;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -29,6 +30,9 @@ pub struct MouseConfig {
     pub force: Option<u16>,
     pub buttons: BTreeMap<u16, Action>,
     pub haptic_on_action: bool,
+    pub menus: Vec<Menu>,
+    /// Tap back when the pointer reaches another item of a radial menu.
+    pub haptic_menu: bool,
 }
 
 impl Default for MouseConfig {
@@ -44,6 +48,8 @@ impl Default for MouseConfig {
             force: None,
             buttons: BTreeMap::new(),
             haptic_on_action: false,
+            menus: vec![Menu::starter(1, "Main")],
+            haptic_menu: true,
         }
     }
 }
@@ -52,12 +58,13 @@ impl Default for MouseConfig {
 #[serde(default)]
 pub struct Config {
     pub mouse: MouseConfig,
+    pub lighting: crate::stack::Stack,
     pub close_to_tray: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { mouse: MouseConfig::default(), close_to_tray: true }
+        Self { mouse: MouseConfig::default(), lighting: Default::default(), close_to_tray: true }
     }
 }
 
