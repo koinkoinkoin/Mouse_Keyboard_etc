@@ -146,6 +146,11 @@ impl Painter {
         let n = menu.items.len().max(1);
         let step = std::f32::consts::TAU / n as f32;
         let mut paint = Paint { anti_alias: true, ..Default::default() };
+        // Almost invisible, so a click in a gap does not reach the window below.
+        paint.set_color_rgba8(0, 0, 0, 3);
+        if let Some(p) = PathBuilder::from_circle(c, c, OUTER * scale) {
+            map.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+        }
         for i in 0..menu.items.len() {
             let mid = i as f32 * step;
             // The same gap in pixels at both radii.

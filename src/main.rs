@@ -9,6 +9,7 @@ mod keyboard;
 mod keycodes;
 mod layout;
 mod mouse;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod ring;
 mod ring_win;
 mod sim;

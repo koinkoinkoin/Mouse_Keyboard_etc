@@ -1,6 +1,8 @@
 //! Window: device rail on the left, the chosen device on the right.
 
 mod keyboard;
+mod lighting;
+mod menus;
 mod mouse;
 pub mod theme;
 
@@ -54,6 +56,8 @@ pub struct App {
     start_hidden: bool,
     demo: bool,
     frames: u32,
+    mouse_changed: bool,
+    lighting_changed: bool,
 }
 
 impl App {
@@ -75,6 +79,8 @@ impl App {
             start_hidden,
             demo,
             frames: 0,
+            mouse_changed: false,
+            lighting_changed: false,
         }
     }
 
@@ -83,6 +89,17 @@ impl App {
             return; // never touch the real settings
         }
         self.save_error = self.config.save().err().map(|e| format!("Settings not saved: {e}"));
+    }
+
+    /// Apply and store what was edited, once typing or dragging is over.
+    fn flush(&mut self) {
+        let mouse = std::mem::take(&mut self.mouse_changed);
+        if mouse {
+            let _ = self.engines.mouse.send(ms::Cmd::Apply(Box::new(self.config.mouse.clone())));
+        }
+        if std::mem::take(&mut self.lighting_changed) || mouse {
+            self.save();
+        }
     }
 
     fn rail(&mut self, ui: &mut Ui, m: &ms::State, k: &kb::State) {
@@ -171,21 +188,31 @@ impl eframe::App for App {
                     }
                     let before = self.config.mouse.clone();
                     self.mouse.show(ui, &m, &mut self.config.mouse, &self.engines);
-                    if before != self.config.mouse {
-                        let _ = self.engines.mouse.send(ms::Cmd::Apply(Box::new(self.config.mouse.clone())));
-                        self.save();
+                    self.mouse_changed |= before != self.config.mouse;
+                }
+                Page::Keyboard => {
+                    let before = self.config.lighting.clone();
+                    self.keyboard.show(ui, &k, &self.engines, &mut self.config.lighting);
+                    if before != self.config.lighting {
+                        // Shown at once; stored when the slider is let go.
+                        let _ = self.engines.keyboard.send(kb::Cmd::Stack(Box::new(self.config.lighting.clone())));
+                        self.lighting_changed = true;
                     }
                 }
-                Page::Keyboard => self.keyboard.show(ui, &k, &self.engines),
                 Page::Settings => self.settings(ui),
             }
             if self.page != Page::Keyboard {
                 self.keyboard.watch(None, &self.engines);
             }
         });
+        let busy = ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input();
+        if !busy || ctx.input(|i| i.viewport().close_requested()) {
+            self.flush();
+        }
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.flush();
         self.engines.stop();
     }
 }

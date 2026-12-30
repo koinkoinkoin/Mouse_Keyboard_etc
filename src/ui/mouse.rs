@@ -8,11 +8,12 @@ pub struct View {
     tab: usize,
     button: u16,
     confirm_host: Option<u8>,
+    menus: super::menus::Editor,
 }
 
 impl View {
     pub fn new(tab: usize) -> Self {
-        Self { tab, button: 0xC3, confirm_host: None }
+        Self { tab, button: 0xC3, confirm_host: None, menus: Default::default() }
     }
 
     pub fn show(&mut self, ui: &mut Ui, s: &State, c: &mut MouseConfig, e: &Engines) {
@@ -27,11 +28,12 @@ impl View {
             hint(ui, "Move it to wake it up, and check that it is set to this computer. It works through a Logi Bolt receiver or Bluetooth. The search continues on its own.");
             return;
         }
-        tabs(ui, &mut self.tab, &["Buttons", "Pointer and wheel", "Haptics", "Computers"]);
+        tabs(ui, &mut self.tab, &["Buttons", "Radial menu", "Pointer and wheel", "Haptics", "Computers"]);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
             0 => self.buttons(ui, s, c),
-            1 => pointer(ui, s, c, e),
-            2 => haptics(ui, s, c, e),
+            1 => self.menus.show(ui, s, c),
+            2 => pointer(ui, s, c, e),
+            3 => haptics(ui, s, c, e),
             _ => self.computers(ui, s, e),
         });
     }
@@ -52,7 +54,8 @@ impl View {
                 }
                 let mut a = c.buttons.get(&b.cid).cloned().unwrap_or_default();
                 let before = a.clone();
-                action_editor(ui, "main", &mut a, b.raw_xy);
+                let menus: Vec<(u32, String)> = c.menus.iter().map(|m| (m.id, m.name.clone())).collect();
+                action_editor(ui, "main", &mut a, b.raw_xy, &menus);
                 if a != before {
                     // Kept even when native, so the thread knows to give the button back.
                     c.buttons.insert(b.cid, a);
@@ -162,8 +165,13 @@ fn smooth(pts: &[(f32, f32)]) -> Vec<Pos2> {
     v
 }
 
-fn action_editor(ui: &mut Ui, id: &str, a: &mut Action, gestures: bool) {
-    let shown = a.label();
+pub fn action_editor(ui: &mut Ui, id: &str, a: &mut Action, gestures: bool, menus: &[(u32, String)]) {
+    let menu = |name: &str| format!("Radial menu: {name}");
+    let shown = match &*a {
+        Action::Native if id != "main" => "Nothing".into(),
+        Action::Ring(r) => menus.iter().find(|m| m.0 == *r).map_or("Missing menu".into(), |m| menu(&m.1)),
+        a => a.label(),
+    };
     ComboBox::from_id_salt(id).selected_text(shown).height(420.0).show_ui(ui, |ui| {
         let native = if id == "main" { "Mouse default" } else { "Nothing" };
         ui.selectable_value(a, Action::Native, native);
@@ -185,6 +193,9 @@ fn action_editor(ui: &mut Ui, id: &str, a: &mut Action, gestures: bool) {
         }
         if ui.selectable_label(matches!(a, Action::Open(_)), "Open an app or file").clicked() && !matches!(a, Action::Open(_)) {
             *a = Action::Open(String::new());
+        }
+        for (n, name) in menus {
+            ui.selectable_value(a, Action::Ring(*n), menu(name));
         }
         ui.separator();
         for (n, v) in PRESETS {
@@ -222,7 +233,7 @@ fn action_editor(ui: &mut Ui, id: &str, a: &mut Action, gestures: bool) {
             for (name, slot) in [("Press only", &mut g.tap), ("Move up", &mut g.up), ("Move down", &mut g.down), ("Move left", &mut g.left), ("Move right", &mut g.right)] {
                 ui.horizontal_top(|ui| {
                     cell(ui, 90.0, name);
-                    ui.vertical(|ui| action_editor(ui, name, slot, false));
+                    ui.vertical(|ui| action_editor(ui, name, slot, false, menus));
                 });
             }
         }

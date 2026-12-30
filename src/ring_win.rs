@@ -249,3 +249,43 @@ pub fn spawn(rx: Receiver<Msg>, out: Sender<crate::mouse::Cmd>) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opens a real window; run it by hand or under Wine.
+    #[test]
+    #[ignore]
+    fn overlay_follows_the_pointer() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (out, got) = std::sync::mpsc::channel();
+        spawn(rx, out);
+        let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let mut menus = vec![Menu::starter(1, "Main"), Menu::starter(2, "More")];
+        menus[0].items[2].action = Action::Ring(2);
+        let visible = || unsafe { IsWindowVisible(FindWindowW(wide("DeskTunerRing").as_ptr(), null())) != 0 };
+        unsafe { SetCursorPos(400, 400) };
+        let front = unsafe { GetForegroundWindow() };
+        tx.send(Msg::Press(menus.clone(), 1)).unwrap();
+        pause(700);
+        assert!(visible());
+        assert_eq!(unsafe { GetForegroundWindow() }, front, "the focus moved");
+        unsafe { SetCursorPos(400, 300) };
+        pause(1500); // time for a screenshot
+        tx.send(Msg::Release).unwrap();
+        pause(300);
+        assert!(!visible());
+        assert!(matches!(got.try_recv(), Ok(crate::mouse::Cmd::Ring(Out::Tick))));
+        assert!(matches!(got.try_recv(), Ok(crate::mouse::Cmd::Ring(Out::Run(a))) if a == menus[0].items[0].action));
+        // Near a corner the menu stays on the screen and the pointer goes to its center.
+        unsafe { SetCursorPos(2, 2) };
+        tx.send(Msg::Press(menus.clone(), 1)).unwrap();
+        pause(300);
+        assert_eq!((cursor().x, cursor().y), (176, 176));
+        // A second press closes it.
+        tx.send(Msg::Press(menus, 1)).unwrap();
+        pause(200);
+        assert!(!visible());
+    }
+}

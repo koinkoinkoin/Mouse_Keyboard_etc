@@ -3,6 +3,7 @@ use crate::k2he::*;
 use crate::keyboard::{Backup, Cmd, State};
 use crate::keycodes::{self as kc, label};
 use crate::layout::{self, Key};
+use crate::stack::Stack;
 use eframe::egui::*;
 use std::collections::BTreeSet;
 
@@ -21,6 +22,7 @@ pub struct View {
     confirm_reset: bool,
     pending: Option<Box<Backup>>,
     file_error: Option<String>,
+    lighting: super::lighting::Panel,
 }
 
 /// How one keycap is drawn.
@@ -48,6 +50,7 @@ impl View {
             confirm_reset: false,
             pending: None,
             file_error: None,
+            lighting: Default::default(),
         }
     }
 
@@ -58,7 +61,7 @@ impl View {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, s: &State, e: &Engines) {
+    pub fn show(&mut self, ui: &mut Ui, s: &State, e: &Engines, stack: &mut Stack) {
         heading(ui, "Keychron K2 HE");
         for err in [&s.error, &self.file_error].into_iter().flatten() {
             ui.add_space(6.0);
@@ -83,7 +86,7 @@ impl View {
             0 => self.travel(ui, s, keys, e),
             1 => self.assignments(ui, s, keys, e),
             2 => self.opposing(ui, s, keys, e),
-            3 => lighting(ui, s, e),
+            3 => self.lighting.show(ui, s, keys, e, stack),
             _ => self.maintenance(ui, s, keys, e),
         });
     }
@@ -512,46 +515,4 @@ fn gauge(ui: &mut Ui, t: Travel, live: Option<Live>) -> Option<u8> {
     p.hline(slot.left() - 8.0..=slot.right() + 8.0, y(act), Stroke::new(3.0_f32, AMBER));
     p.text(pos2(slot.right() + 12.0, y(act)), Align2::LEFT_CENTER, format!("{act:.1}"), FontId::new(17.0, display()), INK);
     out
-}
-
-fn lighting(ui: &mut Ui, s: &State, e: &Engines) {
-    let mut l = s.light;
-    title(ui, "Backlight");
-    ui.horizontal(|ui| {
-        cell(ui, 150.0, "Effect");
-        ComboBox::from_id_salt("effect").height(420.0).selected_text(*EFFECTS.get(l.effect as usize).unwrap_or(&"Other")).show_ui(ui, |ui| {
-            for (i, n) in EFFECTS.iter().enumerate() {
-                ui.selectable_value(&mut l.effect, i as u8, *n);
-            }
-        });
-    });
-    let pct = |v: u8| (v as f32 / 2.55).round();
-    let raw = |v: f32| (v * 2.55).round() as u8;
-    if let Some(v) = slider(ui, "Brightness", pct(l.brightness), 0.0..=100.0, 1.0, 0, "%") {
-        l.brightness = raw(v);
-    }
-    if l.effect > 1 {
-        if let Some(v) = slider(ui, "Speed", pct(l.speed), 0.0..=100.0, 1.0, 0, "%") {
-            l.speed = raw(v);
-        }
-    }
-    // Other effects choose their own colors.
-    if matches!(l.effect, 1..=3 | 18..=20 | 22) {
-        if let Some(v) = slider(ui, "Hue", (l.hue as f32 / 255.0 * 360.0).round(), 0.0..=360.0, 1.0, 0, "°") {
-            l.hue = (v / 360.0 * 255.0).round() as u8;
-        }
-        if let Some(v) = slider(ui, "Saturation", pct(l.sat), 0.0..=100.0, 1.0, 0, "%") {
-            l.sat = raw(v);
-        }
-        let color: Color32 = ecolor::Hsva::new(l.hue as f32 / 255.0, l.sat as f32 / 255.0, 1.0, 1.0).into();
-        ui.horizontal(|ui| {
-            ui.add_space(158.0);
-            let (r, _) = ui.allocate_exact_size(vec2(230.0, 22.0), Sense::hover());
-            ui.painter().rect_filled(r, 5.0, color);
-        });
-    }
-    if l != s.light {
-        e.keyboard_state.lock().unwrap().light = l;
-        let _ = e.keyboard.send(Cmd::Light(l));
-    }
 }
