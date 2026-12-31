@@ -135,6 +135,13 @@ pub fn hs(hue: u16, sat: u8) -> Hs {
     ((hue as f32 / 360.0 * 255.0).round() as u8, (sat as f32 * 2.55).round() as u8)
 }
 
+/// How different two colors look, squared: a key press far outweighs a drifting background.
+pub fn gap(a: Hs, b: Hs) -> f32 {
+    let f = |c: Hs| rgb(c.0 as f32 / 255.0 * 360.0, c.1 as f32 / 255.0);
+    let (a, b) = (f(a), f(b));
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
+}
+
 const LONGEST: f32 = 4.0;
 
 impl Renderer {

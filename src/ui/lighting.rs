@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 pub struct Panel {
     start: Instant,
     preview: Renderer,
+    busy_until: Instant,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        Self { start: Instant::now(), preview: Renderer::default() }
+        Self { start: Instant::now(), preview: Renderer::default(), busy_until: Instant::now() }
     }
 }
 
@@ -86,7 +87,7 @@ impl Panel {
             });
         }
         self.preview(ui, keys, &stack.layers);
-        hint(ui, "Click a key to try the reactive layers.");
+        hint(ui, "Move the pointer over the drawing to see it move, and click a key to try the reactive layers.");
         ui.add_space(12.0);
 
         let mut up = None;
@@ -183,7 +184,14 @@ impl Panel {
         for (k, c) in keys.iter().zip(self.preview.render(layers, &leds, t)) {
             ui.painter().rect_filled(cap(k), 4.0, color(c.0, c.1));
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        // At the screen's own pace, and only under the pointer: a steady trickle of frames
+        // makes some variable refresh rate screens flicker.
+        if ui.rect_contains_pointer(rect) || self.busy_until > Instant::now() {
+            if ui.rect_contains_pointer(rect) {
+                self.busy_until = Instant::now() + Duration::from_secs(1);
+            }
+            ui.ctx().request_repaint();
+        }
     }
 }
 

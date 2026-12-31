@@ -6,7 +6,7 @@ use crate::stack::{hs, Led, Renderer, Stack};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -218,14 +218,29 @@ struct Painter {
     original_indicator: Indicator,
     renderer: Renderer,
     start: Instant,
-    last: Instant,
+    /// Error on each light, added up since it was last sent.
+    debt: Vec<f32>,
+    polled: Instant,
+}
+
+/// What the painter covered, kept so that a short USB failure cannot lose it.
+struct Before {
+    pid: u16,
+    light: Light,
+    colors: Vec<Hs>,
+    kind: u8,
+    indicator: Indicator,
 }
 
 impl Painter {
-    fn start(k: &mut K2He, s: &State, stack: &Stack) -> Result<Self> {
+    fn start(k: &mut K2He, s: &State, stack: &Stack, before: Option<Before>) -> Result<Self> {
         let keys = crate::layout::for_pid(s.pid).map(|l| l.1).unwrap_or_default();
         let map = k.led_map()?;
-        let original = k.colors(map.len())?;
+        let shown = k.colors(map.len())?;
+        let (original, original_type, original_indicator) = match before {
+            Some(b) if b.colors.len() == shown.len() => (b.colors, b.kind, b.indicator),
+            _ => (shown.clone(), k.per_key_type()?, k.indicator()?),
+        };
         let (mut leds, mut index) = (Vec::new(), Vec::new());
         for (n, key) in map.iter().enumerate() {
             if let Some(q) = keys.iter().find(|q| Some((q.0, q.1)) == *key) {
@@ -237,17 +252,19 @@ impl Painter {
         let mut p = Self {
             leds,
             index,
-            sent: original.clone(),
+            debt: vec![0.0; shown.len()],
+            sent: shown,
             original,
-            original_type: k.per_key_type()?,
-            original_indicator: k.indicator()?,
+            original_type,
+            original_indicator,
             renderer: Renderer::default(),
             start: now,
-            last: now,
+            polled: now,
         };
         p.indicator(k, stack)?;
         // Fill the first frame before showing it.
-        p.frame(k, stack)?;
+        let first = p.wanted(stack);
+        p.send(k, &first)?;
         k.set_per_key_type(0)?;
         k.set_light(s.light, Light { effect: PER_KEY_EFFECT, ..s.light })?;
         ensure!(k.effect()? == PER_KEY_EFFECT, "this firmware has no per-key lighting effect");
@@ -266,15 +283,37 @@ impl Painter {
         })
     }
 
-    fn frame(&mut self, k: &mut K2He, stack: &Stack) -> Result<()> {
-        self.last = Instant::now();
+    fn wanted(&self, stack: &Stack) -> Vec<Hs> {
         let t = self.start.elapsed().as_secs_f32();
-        self.renderer.keys(k.pressed()?, t);
         let mut next = self.sent.clone();
         for (c, &n) in self.renderer.render(&stack.layers, &self.leds, t).into_iter().zip(&self.index) {
             next[n] = c;
         }
-        self.send(k, &next)
+        next
+    }
+
+    /// Read the keys, then send the nine neighbouring lights that are the most wrong.
+    /// A whole keyboard takes ten messages; this way a key press never waits for them.
+    /// False when every light is already right.
+    fn step(&mut self, k: &mut K2He, stack: &Stack) -> Result<bool> {
+        if self.polled.elapsed() >= Duration::from_millis(3) {
+            let keys = k.pressed()?;
+            self.polled = Instant::now();
+            self.renderer.keys(keys, self.start.elapsed().as_secs_f32());
+        }
+        let next = self.wanted(stack);
+        for (d, (a, b)) in self.debt.iter_mut().zip(next.iter().zip(&self.sent)) {
+            // Adding up lets slow changes have their turn too.
+            *d = if a == b { 0.0 } else { *d + crate::stack::gap(*a, *b).max(1e-6) };
+        }
+        let width = 9.min(next.len());
+        let best = self.debt.windows(width.max(1)).map(|w| w.iter().sum::<f32>()).enumerate().max_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((at, _)) = best.filter(|b| b.1 > 0.0) else { return Ok(false) };
+        let span = at..at + width;
+        k.set_colors(at, &next[span.clone()])?;
+        self.sent[span.clone()].copy_from_slice(&next[span.clone()]);
+        self.debt[span].fill(0.0);
+        Ok(true)
     }
 
     /// Send only the groups of nine that changed.
@@ -308,14 +347,18 @@ pub fn first_backup(dir: &std::path::Path, pid: u16) -> PathBuf {
 }
 
 pub fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<State>>, mut stack: Stack, mut find: Finder, backup_dir: PathBuf, repaint: Repaint) {
+    // Compared with what was last published, not with `shared`: the window writes its own
+    // edits there, and they must not jump back while their command is on its way.
+    let published = std::cell::RefCell::new(State::default());
     let publish = |s: &State| {
-        let mut g = shared.lock().unwrap();
-        if *g != *s {
-            *g = s.clone();
-            drop(g);
+        let mut last = published.borrow_mut();
+        if *last != *s {
+            *last = s.clone();
+            *shared.lock().unwrap() = s.clone();
             repaint();
         }
     };
+    let mut before: Option<Before> = None;
     'search: loop {
         let mut error = None;
         let opened = find().and_then(|f| f.map(|(mut k, pid)| read_state(&mut k, pid).map(|s| (k, s))).transpose());
@@ -336,6 +379,11 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<State>>, mut stack: Stack, mut f
             }
             continue;
         };
+        // Still showing our colors after a short disconnection: the real settings are the saved ones.
+        before = before.filter(|b| b.pid == s.pid && s.light.effect == PER_KEY_EFFECT);
+        if let Some(b) = &before {
+            s.light = b.light;
+        }
 
         // Changes are refused until the original state is safe on disk.
         let path = first_backup(&backup_dir, s.pid);
@@ -355,11 +403,13 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<State>>, mut stack: Stack, mut f
         let mut alive_at = Instant::now();
         let mut calibration_at = Instant::now();
         let mut painter: Option<Painter> = None;
+        let mut check = 0u32;
+        let mut watched_at = Instant::now();
         loop {
             let calibrating = s.calibration.is_some_and(|c| c.running);
             let wanted = stack.enabled && s.per_key && safe && !calibrating && s.layered != Layered::Paused;
             if wanted && painter.is_none() {
-                match Painter::start(&mut k, &s, &stack) {
+                match Painter::start(&mut k, &s, &stack, before.take()) {
                     Ok(p) => {
                         painter = Some(p);
                         s.layered = Layered::Running;
@@ -380,12 +430,16 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<State>>, mut stack: Stack, mut f
                     s.layered = Layered::Off;
                 }
             }
-            let wait = match &painter {
-                Some(p) => 16u64.saturating_sub(p.last.elapsed().as_millis() as u64),
-                None if watch.is_some() && !calibrating => 12,
-                None => 150,
+            // Waiting on the channel rounds up to 16 ms on Windows, too coarse while painting.
+            let next = if painter.is_some() {
+                rx.try_recv().map_err(|e| match e {
+                    TryRecvError::Empty => RecvTimeoutError::Timeout,
+                    TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                })
+            } else {
+                rx.recv_timeout(Duration::from_millis(if watch.is_some() && !calibrating { 12 } else { 150 }))
             };
-            match rx.recv_timeout(Duration::from_millis(wait)) {
+            match next {
                 Ok(Cmd::Stack(new)) => {
                     if let Some(p) = painter.as_ref().filter(|_| new.caps != stack.caps) {
                         if let Err(e) = p.indicator(&mut k, &new) {
@@ -473,38 +527,55 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<State>>, mut stack: Stack, mut f
                         s.calibration = Some(c);
                     }
                 }
-            } else if let Some(key) = watch {
+            } else if let Some(key) = watch.filter(|_| painter.is_none() || watched_at.elapsed() > Duration::from_millis(30)) {
+                watched_at = Instant::now();
                 if let Ok(l) = k.live(key) {
                     s.live = Some(l);
                 }
             }
+            let mut lost = false;
             if let Some(p) = &mut painter {
-                // A lost cable shows up in the check below.
-                if p.frame(&mut k, &stack).is_err() {
-                    alive_at -= Duration::from_secs(2);
+                let began = Instant::now();
+                match p.step(&mut k, &stack) {
+                    Ok(sent) => {
+                        let pace = Duration::from_millis(if sent { 2 } else { 4 });
+                        std::thread::sleep(pace.saturating_sub(began.elapsed()));
+                    }
+                    Err(_) => lost = k.info().is_err(),
                 }
             }
-            if alive_at.elapsed() > Duration::from_secs(2) {
+            // One question at a time, so the checks do not hold up the lighting.
+            if !lost && alive_at.elapsed() > Duration::from_millis(600) {
                 alive_at = Instant::now();
-                if painter.is_some() {
-                    match k.light() {
-                        Ok(l) if l.effect != PER_KEY_EFFECT => {
-                            s.light = l;
-                            s.layered = Layered::Paused;
+                check += 1;
+                match (check % 3, painter.is_some()) {
+                    (0, true) => {
+                        if k.effect().is_ok_and(|e| e != PER_KEY_EFFECT) {
+                            if let Ok(l) = k.light() {
+                                s.light = l;
+                                s.layered = Layered::Paused;
+                            }
                         }
-                        // Brightness keys still work.
-                        Ok(l) => s.light.brightness = l.brightness,
-                        Err(_) => {}
                     }
-                }
-                match k.info() {
+                    // Brightness keys still work.
+                    (1, true) => s.light.brightness = k.brightness().unwrap_or(s.light.brightness),
                     // Fn + P + number also changes the profile.
-                    Ok(i) => s.info.current = i.current,
-                    Err(_) => {
-                        publish(&State::default());
-                        continue 'search;
-                    }
+                    _ => match k.info().or_else(|_| k.info()) {
+                        Ok(i) => s.info.current = i.current,
+                        Err(_) => lost = true,
+                    },
                 }
+            }
+            if lost {
+                before = painter.take().map(|p| Before {
+                    pid: s.pid,
+                    light: s.light,
+                    colors: p.original,
+                    kind: p.original_type,
+                    indicator: p.original_indicator,
+                });
+                publish(&State::default());
+                continue 'search;
             }
             publish(&s);
         }
@@ -642,6 +713,60 @@ mod tests {
         let after = sim.lighting();
         assert_eq!(after.0[2], 7);
         assert_eq!((after.1, after.2, after.3), (before.1, before.2, before.3));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keys_light_up_at_once_over_a_moving_background() {
+        use crate::stack::{Kind, Layer};
+        let dir = std::env::temp_dir().join(format!("desktuner-latency-{}", std::process::id()));
+        let sim = KeyboardSim::new(0x0E20);
+        let before = sim.lighting();
+        let shared = Arc::new(Mutex::new(State::default()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stack = Stack { enabled: true, layers: vec![Layer::new(Kind::Wave), Layer::new(Kind::KeyFade)], caps: None };
+        let (s2, sim2, d2) = (shared.clone(), sim.clone(), dir.clone());
+        let find = move || -> Result<_> {
+            let mut k = sim2.connect();
+            k.info()?;
+            Ok(Some((k, 0x0E20)))
+        };
+        let th = std::thread::spawn(move || run(rx, s2, stack, Box::new(find), d2, Arc::new(|| {})));
+        let ms = |test: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !test() {
+                assert!(t.elapsed() < Duration::from_secs(6), "timed out");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            t.elapsed().as_millis()
+        };
+        let running = || shared.lock().unwrap().layered == Layered::Running;
+        ms(&running);
+        sim.cable(2, false);
+        std::thread::sleep(Duration::from_millis(100));
+        let mut times = Vec::new();
+        for i in 0..24u64 {
+            let key = [(1, 3), (2, 7), (3, 9), (5, 1)][i as usize % 4];
+            sim.hold(Some(key));
+            times.push(ms(&|| sim.color(key) == (0, 0)));
+            sim.hold(None);
+            std::thread::sleep(Duration::from_millis(70 + i * 7 % 23));
+        }
+        times.sort();
+        println!("median {} ms, worst {} ms", times[12], times[23]);
+        assert!(times[12] <= 15 && times[23] <= 40, "{times:?}");
+        // The background keeps moving everywhere.
+        let old = sim.lighting().1;
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(old.iter().zip(&sim.lighting().1).all(|(a, b)| a != b));
+        // A short cut in the connection must not make our colors look like the original ones.
+        sim.cable(0, true);
+        ms(&|| !shared.lock().unwrap().connected);
+        sim.cable(0, false);
+        ms(&running);
+        tx.send(Cmd::Quit).unwrap();
+        th.join().unwrap();
+        assert_eq!(sim.lighting(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

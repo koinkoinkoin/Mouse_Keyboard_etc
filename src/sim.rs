@@ -266,6 +266,9 @@ struct Board {
     held: Option<(u8, u8)>,
     calibration: u8,
     saves: usize,
+    /// Time one message takes, in ms, and whether the cable is out.
+    slow: u64,
+    unplugged: bool,
     ticks: f32,
 }
 
@@ -446,6 +449,8 @@ impl KeyboardSim {
             held: None,
             calibration: 0,
             saves: 0,
+            slow: 0,
+            unplugged: false,
             ticks: 0.0,
         };
         Self { board: Arc::new(Mutex::new(board)), queue: Arc::default() }
@@ -470,6 +475,12 @@ impl KeyboardSim {
     #[cfg(test)]
     pub fn effect(&self) -> u8 {
         self.board.lock().unwrap().light[2]
+    }
+
+    #[cfg(test)]
+    pub fn cable(&self, slow: u64, unplugged: bool) {
+        let mut b = self.board.lock().unwrap();
+        (b.slow, b.unplugged) = (slow, unplugged);
     }
 
     #[cfg(test)]
@@ -507,6 +518,12 @@ impl KeyboardSim {
 
 impl Link for KeyboardSim {
     fn write(&mut self, d: &[u8]) -> Result<()> {
+        let (slow, unplugged) = {
+            let b = self.board.lock().unwrap();
+            (b.slow, b.unplugged)
+        };
+        std::thread::sleep(Duration::from_millis(slow));
+        anyhow::ensure!(!unplugged, "unplugged");
         assert_eq!((d.len(), d[0]), (33, 0));
         let mut d = d[1..].to_vec();
         let mut b = self.board.lock().unwrap();

@@ -528,6 +528,10 @@ impl K2He {
         self.rgb(rgb::INDICATOR_SET, &[i.disabled, i.hue, i.sat, i.val]).map(|_| ())
     }
 
+    pub fn brightness(&mut self) -> Result<u8> {
+        Ok(self.xfer(&[cmd::VALUE_GET, 3, 1], 3)?[3])
+    }
+
     pub fn effect(&mut self) -> Result<u8> {
         Ok(self.xfer(&[cmd::VALUE_GET, 3, 2], 3)?[3])
     }

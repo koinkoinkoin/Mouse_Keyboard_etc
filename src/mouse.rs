@@ -437,11 +437,13 @@ fn pulse(h: &mut Hidpp, s: &State) {
 pub type Finder = Box<dyn FnMut() -> Result<Option<(Hidpp, String)>> + Send>;
 
 pub fn run(rx: Receiver<Cmd>, shared: Arc<Mutex<State>>, mut cfg: MouseConfig, mut find: Finder, mut out: Box<dyn Output>, repaint: Repaint) {
+    // The window writes its own edits to `shared`; see `keyboard::run`.
+    let published = std::cell::RefCell::new(State::default());
     let publish = |s: &State| {
-        let mut g = shared.lock().unwrap();
-        if *g != *s {
-            *g = s.clone();
-            drop(g);
+        let mut last = published.borrow_mut();
+        if *last != *s {
+            *last = s.clone();
+            *shared.lock().unwrap() = s.clone();
             repaint();
         }
     };
